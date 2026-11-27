@@ -1,3 +1,9 @@
 fastapi>=0.115,<1.0
 httpx>=0.27,<1.0
 uvicorn[standard]>=0.30,<1.0
+python-dotenv>=1.0,<2.0
+scikit-learn>=1.4,<2.0
+numpy>=1.26,<3.0
+# Optional — only needed when ENABLE_LOCAL_ML=true
+# transformers>=4.40,<5.0
+# torch>=2.2,<3.0
