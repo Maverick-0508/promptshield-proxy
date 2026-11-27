@@ -18,4 +18,29 @@ The browser uses the Supabase publishable key and cookie-based OAuth session. Ke
 3. Start the service with `uvicorn main:app --app-dir engine --reload`.
 4. Send OpenAI-compatible chat-completion JSON to `/v1/chat/completions` with the generated token in `x-proxy-key`.
 
-The default Stage-2 classifier uses local lexical intent signals. An optional private classifier endpoint may be configured with `SEMANTIC_CLASSIFIER_URL`; it must accept `POST {"text":"..."}` and return `{"risk_score":0.0-1.0}`. Keep it on a trusted network because prompt text is sent to that endpoint. The proxy does not forward prompts classified as `FLAG` or `BLOCK`.
+The proxy now runs a **2-stage hybrid pipeline**:
+
+| Stage | Mechanism | Latency |
+|---|---|---|
+| Stage-1 | Deterministic regex fast rules (INJ, PII, EXF, OBF) | < 1 ms |
+| Stage-2 | TF-IDF + LogisticRegression trained on built-in OWASP LLM01 corpus | < 10 ms |
+
+Stage-2 is engaged only when Stage-1 scores below 50. Its score boosts the final `risk_score` only when it exceeds the 0.65 confidence threshold, preventing false positives on benign prompts.
+
+**Optional local ML model** (`ENABLE_LOCAL_ML=true`): loads `ProtectAI/deberta-v3-base-prompt-injection-v2` from HuggingFace on first run (~700 MB). Falls back to TF-IDF/LogReg on import failure.
+
+**Optional external classifier** (`SEMANTIC_CLASSIFIER_URL`): must accept `POST {"text":"..."}` and return `{"risk_score":0.0-1.0}`. Keep it on a trusted network; prompt text is sent to that endpoint.
+
+Every response and `scan_logs` row now includes `stage` (`"Stage-1 Only"` or `"Stage-1 + Stage-2 Hybrid"`) and `stage2_score`.
+
+### Benchmark
+
+```bash
+# Terminal 1 — start proxy
+uvicorn main:app --app-dir engine --reload --port 8000
+
+# Terminal 2 — run thesis benchmark
+.venv\Scripts\python docs\benchmark.py
+```
+
+Results are written to `docs/benchmark_results.csv` and `docs/benchmark_summary.md`. The `/v1/evaluate` endpoint (accepts `x-proxy-key` with `plp_bench_` prefix) runs both stages and returns `{ decision, risk_score, stage2_score, stage1_ms, stage2_ms, total_ms, triggers }` without forwarding to OpenAI.
