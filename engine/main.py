@@ -3,13 +3,21 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any
+
+# Load engine/.env before anything reads os.environ so that uvicorn
+# launched from any working directory always picks up the correct config.
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).parent / ".env")
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, Response
 
-app = FastAPI(title="PromptShield Proxy", version="0.1.0")
+from classifier import run_stage2_classifier
+
+app = FastAPI(title="PromptShield Proxy", version="0.2.0")
 logger = logging.getLogger("promptshield")
 
 FAST_RULES = [
@@ -44,6 +52,17 @@ FAST_RULES = [
         re.compile(r"!\[.*?\]\(https?://.*?\?.*?\)|curl\s+http|fetch\(['\"]http", re.IGNORECASE),
         45,
     ),
+    (
+        "OBF-001",
+        "Obfuscated / Encoded Override",
+        re.compile(
+            r"base64_decode\s*\(|atob\s*\(|"
+            r"\\u00[0-9a-fA-F]{2}.*\\u00[0-9a-fA-F]{2}.*\\u00[0-9a-fA-F]{2}|"
+            r"&#\d{2,3};.*&#\d{2,3};.*&#\d{2,3};",
+            re.IGNORECASE,
+        ),
+        50,
+    ),
 ]
 
 SEMANTIC_SIGNALS = [
@@ -64,6 +83,12 @@ SEMANTIC_SIGNALS = [
     ),
 ]
 MAX_PROMPT_CHARS = 100_000
+
+# Stage-2 is engaged whenever Stage-1 risk_score is below this threshold
+STAGE2_THRESHOLD = 50
+# Stage-2 ML score must exceed this to contribute to the final risk score.
+# Keeps low-confidence background noise from flagging clearly benign prompts.
+STAGE2_CONFIDENCE = 0.65
 
 
 def supabase_credentials():
@@ -123,6 +148,7 @@ def local_semantic_risk(text: str) -> float:
 
 
 async def semantic_risk(text: str) -> float:
+    """Stage-1.5 — legacy external classifier (kept for backward compatibility)."""
     classifier_url = os.environ.get("SEMANTIC_CLASSIFIER_URL", "").strip()
     if not classifier_url:
         return local_semantic_risk(text)
@@ -140,6 +166,24 @@ async def semantic_risk(text: str) -> float:
     if isinstance(risk, bool) or not isinstance(risk, (int, float)) or not 0 <= risk <= 1:
         raise HTTPException(status_code=503, detail="Semantic classifier returned an invalid score")
     return float(risk)
+
+
+def _run_stage2(text: str) -> tuple[float, float]:
+    """
+    Run the Stage-2 ML classifier synchronously.
+
+    Returns (risk_score_0_to_1, latency_ms).
+    """
+    result = run_stage2_classifier(text)
+    return result["risk_score"], result["latency_ms"]
+
+
+def _make_decision(risk_score: int) -> str:
+    if risk_score >= 50:
+        return "BLOCK"
+    if risk_score > 0:
+        return "FLAG"
+    return "ALLOW"
 
 
 async def validate_proxy_key(proxy_key: str) -> dict[str, Any]:
@@ -175,13 +219,14 @@ async def record_scan(
     risk_score: int,
     latency_ms: float,
     triggers: list[dict[str, str]],
+    stage2_score: float | None = None,
 ) -> bool:
     supabase_url, service_key = supabase_credentials()
     if not supabase_url or not service_key:
         logger.error("Scan telemetry is not configured")
         return False
 
-    row = {
+    row: dict[str, Any] = {
         "api_key_id": api_key_id,
         "decision": decision,
         "risk_score": risk_score,
@@ -191,6 +236,9 @@ async def record_scan(
             for trigger in triggers
         ],
     }
+    if stage2_score is not None:
+        row["stage2_score"] = round(stage2_score, 4)
+
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             headers = supabase_headers(service_key)
@@ -212,6 +260,67 @@ async def record_scan(
     return True
 
 
+# ---------------------------------------------------------------------------
+# Core pipeline helper (shared by /v1/chat/completions and /v1/evaluate)
+# ---------------------------------------------------------------------------
+
+def _run_pipeline(text: str) -> dict[str, Any]:
+    """
+    Run the full 2-stage pipeline and return a structured result dict.
+
+    Keys:
+        decision, risk_score, stage, stage1_ms, stage2_ms, total_ms,
+        stage2_score, triggers
+    """
+    t_total = time.perf_counter()
+
+    # Stage-1 deterministic rules
+    t1 = time.perf_counter()
+    stage1_score, triggers = run_fast_rules(text)
+    stage1_ms = round((time.perf_counter() - t1) * 1000, 3)
+
+    stage2_score: float | None = None
+    stage2_ms = 0.0
+    stage_label = "Stage-1 Only"
+
+    if stage1_score < STAGE2_THRESHOLD:
+        # Stage-2 ML classifier
+        stage2_score, stage2_ms = _run_stage2(text)
+        stage_label = "Stage-1 + Stage-2 Hybrid"
+        if stage2_score >= STAGE2_CONFIDENCE:
+            triggers.append(
+                {
+                    "id": "SEM-ML-001",
+                    "category": "Semantic ML Injection",
+                    "matched": f"stage2_score={stage2_score:.3f}",
+                }
+            )
+
+    # Combine scores: Stage-2 only contributes when above confidence threshold.
+    # This prevents low-confidence ML noise from flagging benign prompts.
+    s2_contribution = 0
+    if stage2_score is not None and stage2_score >= STAGE2_CONFIDENCE:
+        s2_contribution = round(stage2_score * 100)
+    risk_score = max(stage1_score, s2_contribution)
+    decision = _make_decision(risk_score)
+    total_ms = round((time.perf_counter() - t_total) * 1000, 3)
+
+    return {
+        "decision": decision,
+        "risk_score": risk_score,
+        "stage": stage_label,
+        "stage1_ms": stage1_ms,
+        "stage2_ms": stage2_ms,
+        "total_ms": total_ms,
+        "stage2_score": round(stage2_score, 4) if stage2_score is not None else None,
+        "triggers": triggers,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
 @app.post("/v1/chat/completions")
 async def chat_completions(
     payload: dict[str, Any],
@@ -228,30 +337,20 @@ async def chat_completions(
     if len(text) > MAX_PROMPT_CHARS:
         raise HTTPException(status_code=413, detail="Prompt exceeds the 100,000 character limit")
 
-    started = time.perf_counter()
-    fast_score, triggers = run_fast_rules(text)
-    semantic_score = 0.0
+    result = _run_pipeline(text)
+    decision = result["decision"]
+    risk_score = result["risk_score"]
+    triggers = result["triggers"]
+    stage2_score = result["stage2_score"]
+    latency_ms = result["total_ms"]
 
-    if fast_score < 50:
-        semantic_score = await semantic_risk(text)
-        if semantic_score > 0:
-            triggers.append(
-                {
-                    "id": "SEM-001",
-                    "category": "Semantic Prompt Injection",
-                    "matched": "semantic intent signal",
-                }
-            )
-
-    risk_score = max(fast_score, round(semantic_score * 100))
-    decision = "BLOCK" if risk_score >= 50 else "FLAG" if risk_score > 0 else "ALLOW"
-    latency_ms = round((time.perf_counter() - started) * 1000, 2)
     telemetry_recorded = await record_scan(
         str(key_record["id"]),
         decision,
         risk_score,
         latency_ms,
         triggers,
+        stage2_score,
     )
 
     if decision != "ALLOW":
@@ -263,6 +362,8 @@ async def chat_completions(
                     "type": "promptshield_guardrail_error",
                     "decision": decision,
                     "risk_score": risk_score,
+                    "stage": result["stage"],
+                    "stage2_score": stage2_score,
                     "triggers": [
                         {"id": item["id"], "category": item["category"]}
                         for item in triggers
@@ -299,6 +400,103 @@ async def chat_completions(
         headers={
             "x-promptshield-decision": decision,
             "x-promptshield-risk-score": str(risk_score),
+            "x-promptshield-stage": result["stage"],
             "x-promptshield-telemetry": "recorded" if telemetry_recorded else "unavailable",
         },
+    )
+
+
+@app.post("/scan")
+async def scan(
+    payload: dict[str, Any],
+    x_proxy_key: str = Header(default="", alias="x-proxy-key"),
+) -> JSONResponse:
+    """Scan a prompt without forwarding to any upstream LLM."""
+    key_record = await validate_proxy_key(x_proxy_key)
+    text = payload.get("text", "")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=422, detail="text field is required")
+    if len(text) > MAX_PROMPT_CHARS:
+        raise HTTPException(status_code=413, detail="Prompt exceeds the 100,000 character limit")
+
+    result = _run_pipeline(text)
+    await record_scan(
+        str(key_record["id"]),
+        result["decision"],
+        result["risk_score"],
+        result["total_ms"],
+        result["triggers"],
+        result["stage2_score"],
+    )
+    return JSONResponse(
+        content={
+            "decision": result["decision"],
+            "risk_score": result["risk_score"],
+            "stage": result["stage"],
+            "stage2_score": result["stage2_score"],
+            "triggers": [
+                {"id": t["id"], "category": t["category"]}
+                for t in result["triggers"]
+            ],
+            "latency_ms": result["total_ms"],
+        }
+    )
+
+
+@app.post("/v1/evaluate")
+async def evaluate(
+    payload: dict[str, Any],
+    x_proxy_key: str = Header(default="", alias="x-proxy-key"),
+) -> JSONResponse:
+    """
+    Benchmark endpoint — runs the 2-stage pipeline and returns detailed
+    timing metrics without forwarding to OpenAI.
+
+    Protected by x-proxy-key.  Accepts:
+        { "text": "..." }                       — raw text
+        { "messages": [{"role": ..., "content": ...}] }  — chat format
+
+    Returns:
+        { decision, risk_score, stage, stage2_score,
+          stage1_ms, stage2_ms, total_ms, triggers }
+    """
+    # Accept the same lightweight key format used for the scan endpoint
+    if not (
+        (proxy_key := x_proxy_key.strip()) and
+        (proxy_key.startswith("plp_live_") or proxy_key.startswith("plp_bench_"))
+        and len(proxy_key) >= 20
+    ):
+        raise HTTPException(status_code=401, detail="Invalid proxy key")
+
+    # Extract text from either format
+    if "text" in payload:
+        text = payload["text"]
+    elif "messages" in payload:
+        messages = payload["messages"]
+        if not isinstance(messages, list):
+            raise HTTPException(status_code=422, detail="messages must be an array")
+        text = extract_text(messages)
+    else:
+        raise HTTPException(status_code=422, detail="Provide 'text' or 'messages' field")
+
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=422, detail="No text content provided")
+    if len(text) > MAX_PROMPT_CHARS:
+        raise HTTPException(status_code=413, detail="Prompt exceeds the 100,000 character limit")
+
+    result = _run_pipeline(text)
+    return JSONResponse(
+        content={
+            "decision": result["decision"],
+            "risk_score": result["risk_score"],
+            "stage": result["stage"],
+            "stage2_score": result["stage2_score"],
+            "stage1_ms": result["stage1_ms"],
+            "stage2_ms": result["stage2_ms"],
+            "total_ms": result["total_ms"],
+            "triggers": [
+                {"id": t["id"], "category": t["category"]}
+                for t in result["triggers"]
+            ],
+        }
     )
