@@ -1,0 +1,20 @@
+# Environment files
+**/.env
+**/.env.*
+!**/.env.example
+
+# JavaScript build artifacts
+**/node_modules/
+**/.next/
+**/out/
+**/coverage/
+**/*.tsbuildinfo
+
+# Python environments and bytecode
+**/.venv/
+**/__pycache__/
+**/*.py[cod]
+
+# Local repository metadata and secrets
+frontend/.git/
+*.pem
